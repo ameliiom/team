@@ -22,7 +22,7 @@ pub const ALERT_LOW: f32 = 6.0;
 /// How long the alert's red arrow shows, in client ticks (3 s).
 pub const ALERT_SHOW: u32 = 60;
 
-/// A teammate on this client, with the client tick their health last dropped.
+/// A friend on this client, with the client tick their health last dropped.
 pub struct Mate {
     pub member: Member,
     pub hurt_at: Option<u32>,
@@ -60,7 +60,18 @@ fn member(read: &dyn Host, player: PlayerRef) -> Option<Member> {
         y,
         z,
         dimension: player.dimension(read).map(|d| d.to_string()).unwrap_or_default(),
+        down: down(&entity.tags(read).unwrap_or_default()),
     })
+}
+
+/// Share marks a downed player with `share.down`, and the revive's progress with
+/// `share.revive.<percent>`.
+pub fn down(tags: &[String]) -> Option<u8> {
+    if !tags.iter().any(|t| t == "share.down") {
+        return None;
+    }
+    let progress = tags.iter().find_map(|t| t.strip_prefix("share.revive.")?.parse::<u8>().ok());
+    Some(progress.unwrap_or(0).min(100))
 }
 
 /// Server, every `EVERY` ticks: each player gets every other player's `Member`.
@@ -131,51 +142,6 @@ pub fn receive(roster: Roster, _cx: &mut dyn IPayloadContext) -> Result<(), Stri
     Ok(())
 }
 
-/// Test builds only (`TEAM_DEMO` set at build time): two made-up mates around the camera, one
-/// circling near and getting hurt every few seconds, one in the Nether, so the cards, arrows and
-/// flash can be checked with one player. A normal build compiles this to nothing. The launcher
-/// reuses a mod whose source did not change, so switching TEAM_DEMO needs a source change too.
-pub fn demo(host: &dyn mod_api::ClientHost) {
-    if option_env!("TEAM_DEMO").is_none() {
-        return;
-    }
-    // Where the camera last was: a full-screen map draws no world and has no camera.
-    static LAST: Mutex<Option<([f64; 3], String)>> = Mutex::new(None);
-    if let Some(camera) = host.camera() {
-        *lock(&LAST) = Some((camera.position, camera.dimension.clone()));
-    }
-    let Some((position, dimension)) = lock(&LAST).clone() else { return };
-    let now = crate::now();
-    let turn = now as f64 / 40.0;
-    let [x, y, z] = position;
-    let near = Member {
-        name: "Friend".into(),
-        health: 20.0 - ((now / 60) % 4) as f32 * 4.0,
-        max_health: 20.0,
-        food: 14,
-        armor: 12,
-        level: 23,
-        x: x + 30.0 * turn.cos(),
-        y,
-        z: z + 30.0 * turn.sin(),
-        dimension,
-    };
-    let far = Member {
-        name: "Explorer".into(),
-        health: 9.0,
-        max_health: 20.0,
-        food: 6,
-        armor: 0,
-        level: 7,
-        x,
-        y,
-        z,
-        dimension: "minecraft:the_nether".into(),
-    };
-    let mut mates = lock(&MATES);
-    *mates = merge(&mates, vec![near, far], now);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -192,7 +158,17 @@ mod tests {
             y: 0.0,
             z: 0.0,
             dimension: "minecraft:overworld".into(),
+            down: None,
         }
+    }
+
+    #[test]
+    fn a_downed_player_reads_from_shares_tags() {
+        let t = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(down(&t(&["other"])), None);
+        assert_eq!(down(&t(&["share.down"])), Some(0));
+        assert_eq!(down(&t(&["share.down", "share.revive.50"])), Some(50));
+        assert_eq!(down(&t(&["share.revive.50"])), None);
     }
 
     #[test]

@@ -1,5 +1,5 @@
 //! What crosses the network: a ping going up to the server, a marker coming down to every
-//! teammate, and the roster the server sends each player. Registered (version "1", optional) in
+//! friend, and the roster the server sends each player. Registered (version "1", optional) in
 //! `Hooks::register`: on a server without the mod, pings and cards stay empty.
 use mod_api::{PayloadCodec, ToClient, ToServer, VarInt};
 use std::sync::OnceLock;
@@ -52,7 +52,7 @@ pub struct Marker {
     pub dimension: String,
 }
 
-/// One teammate as the server sees them.
+/// One friend as the server sees them.
 #[derive(PayloadCodec, Clone)]
 pub struct Member {
     pub name: String,
@@ -68,6 +68,9 @@ pub struct Member {
     pub y: f64,
     pub z: f64,
     pub dimension: String,
+    /// Down and waiting to be revived (Share's revive), with how far a reviving friend got,
+    /// 0 to 100; none while up.
+    pub down: Option<u8>,
 }
 
 /// Server → one client: everyone else on the team.

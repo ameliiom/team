@@ -1,14 +1,16 @@
 //! Drawing, all in one HUD layer, with the game's own pieces: the locator-bar dot for markers,
-//! the player-head item for a teammate's face, the HUD's heart, food and armour sprites, the
+//! the player-head item for a friend's face, the HUD's heart, food and armour sprites, the
 //! experience level's green number, and block icons for dimensions. Right-to-left languages
 //! mirror the cards (`kit::rtl`).
 use crate::payloads::PingKind;
 use crate::ping::{distance, view_vector, MARKERS};
 use crate::roster::{Mate, ALERT_SHOW, FLASH, MATES};
-use crate::settings::{self as s, Side};
+use crate::kit::hud as place_hud;
+use crate::kit::marker;
+use crate::settings as s;
 use crate::lock;
-use mod_api::client::hud_layout::Blend;
-use mod_api::{ClientHost, Compound, DrawContext, GuiDraw, ItemKey, ItemStack, Tag};
+use crate::kit::gui::{self, ICON, PLAIN, VISIBLE};
+use mod_api::{ClientHost, Compound, DrawContext, ItemKey, ItemStack, Tag};
 #[allow(unused_imports)]
 use mod_api::prelude::*;
 
@@ -17,7 +19,6 @@ const EDGE: f32 = 14.0;
 /// Space between the screen edge and a panel's visible edge, and between two panels.
 const MARGIN: f32 = 4.0;
 /// A HUD icon (heart, food, armour) as the vanilla HUD spaces them.
-const ICON: f32 = 8.0;
 const HEAD: f32 = 16.0;
 /// A text line's height with its shadow.
 const LINE: f32 = 9.0;
@@ -25,15 +26,7 @@ const LINE: f32 = 9.0;
 const SPACE: f32 = 4.0;
 /// Ten icons, as wide as the HUD's heart row.
 const ROW_W: f32 = 10.0 * ICON + 1.0;
-/// The card is the game's tooltip panel (`tooltip/background` and `tooltip/frame`), drawn as
-/// vanilla's `TooltipRenderUtil` does: the sprites span the content plus `BLEED` on every side,
-/// and their visible part starts `VISIBLE` outside the content, the same on all four sides.
-const BACKGROUND: &str = "tooltip/background";
-const FRAME: &str = "tooltip/frame";
-const BLEED: f32 = 12.0;
-const VISIBLE: f32 = 4.0;
-const PANEL_TINT: u32 = 0xFFFF_FFFF;
-/// A hurt teammate's panel, for the flash.
+/// A hurt friend's panel, for the flash.
 const HURT_TINT: u32 = 0xFFFF_6060;
 const DANGER: u32 = 0xFFFF_5555;
 const TEXT: u32 = 0xFFFF_FFFF;
@@ -41,11 +34,11 @@ const DIM: u32 = 0xFFAA_AAAA;
 /// The experience level's colour (`Gui.renderExperienceLevel`).
 const LEVEL: u32 = 0xFF80_FF20;
 
-/// Where a world point lands on screen, in GUI pixels, or the edge point and angle of the arrow
-/// toward it when it is behind the camera or off screen.
+/// Where a world point lands on screen, in GUI pixels, or, when it is behind the camera or off
+/// screen, the point on the screen's inset edge in its direction.
 pub enum OnScreen {
     Visible { x: f32, y: f32 },
-    Edge { x: f32, y: f32, angle: f32 },
+    Edge { x: f32, y: f32 },
 }
 
 /// A player's stable colour (ARGB), from their name: the same on every client and every run.
@@ -82,6 +75,9 @@ pub fn bearing(eye: [f64; 3], yaw: f32, at: [f64; 3]) -> f32 {
 /// The top corners' room, in GUI pixels, that edge arrows keep clear: where minimaps sit (Map's
 /// is 143 square with its frame, plus its coordinates and margin).
 const CORNER: [f32; 2] = [156.0, 172.0];
+/// The bottom centre's room that edge arrows keep clear, as (half width, height): the hotbar
+/// (182 wide) and the hearts, armour, food and air rows above it, plus an arrow's size.
+const BAR: [f32; 2] = [108.0, 64.0];
 
 /// The point on the screen's inset edge in direction `angle` from the centre (0 = up), slid
 /// along its edge out of a top corner.
@@ -90,6 +86,17 @@ pub fn edge_point(angle: f32, [w, h]: [f32; 2]) -> [f32; 2] {
     let (hw, hh) = (w / 2.0 - EDGE, h / 2.0 - EDGE);
     let scale = (hw / dx.abs().max(1e-6)).min(hh / dy.abs().max(1e-6));
     let [x, y] = [w / 2.0 + dx * scale, h / 2.0 + dy * scale];
+    let [x, y] = out_of_corners([x, y], [w, h]);
+    // Out of the hotbar and the rows above it, along the bottom edge to the side it leans to.
+    let in_bar = y > h - BAR[1] && (x - w / 2.0).abs() < BAR[0];
+    if in_bar && BAR[0] + EDGE <= w / 2.0 && BAR[1] * 2.0 <= h {
+        let side = if dx < 0.0 { -1.0 } else { 1.0 };
+        return [w / 2.0 + side * BAR[0], y];
+    }
+    [x, y]
+}
+
+fn out_of_corners([x, y]: [f32; 2], [w, h]: [f32; 2]) -> [f32; 2] {
     let in_corner = y < CORNER[1] && (x < CORNER[0] || x > w - CORNER[0]);
     if !in_corner || CORNER[1] * 2.0 > h || CORNER[0] * 2.0 > w {
         return [x, y];
@@ -116,39 +123,17 @@ pub fn place(host: &dyn ClientHost, at: [f64; 3], screen: [f32; 2]) -> Option<On
     let camera = host.camera()?;
     let angle = bearing(camera.position, camera.yaw, at);
     let [x, y] = edge_point(angle, screen);
-    Some(OnScreen::Edge { x, y, angle })
+    Some(OnScreen::Edge { x, y })
 }
 
-/// A triangle pointing in `angle` (0 = up), centred on `at`.
-fn arrow(draw: &mut dyn DrawContext, at: [f32; 2], angle: f32, r: f32, argb: u32) {
-    let turn = |dx: f32, dy: f32| {
-        let (sin, cos) = angle.sin_cos();
-        [at[0] + dx * cos - dy * sin, at[1] + dx * sin + dy * cos]
-    };
-    let tip = turn(0.0, -r);
-    draw.quad([tip, turn(r * 0.8, r * 0.7), turn(0.0, r * 0.3), turn(-r * 0.8, r * 0.7)], argb);
+/// One of the game's GUI sprites (Kit's one way to paint it), times `tint`.
+fn blit(draw: &mut dyn DrawContext, name: &str, rect: [f32; 4], tint: u32) {
+    let _ = draw.gui_paint(&[gui::sprite(name, rect, tint)]);
 }
 
-/// One of the game's GUI sprites (`hud/heart/full`), as vanilla's `blitSprite` draws it,
-/// multiplied by `tint` (opaque white keeps its colours).
-fn blit(draw: &mut dyn DrawContext, name: &str, [x, y, w, h]: [f32; 4], tint: u32) -> bool {
-    let op = GuiDraw::Sprite {
-        sprite: name.to_owned().into(),
-        x: x.round() as i32,
-        y: y.round() as i32,
-        w: w.round() as i32,
-        h: h.round() as i32,
-        region: None,
-        color: tint,
-        blend: Blend::Textured,
-    };
-    draw.gui_paint(&[op]).is_ok()
-}
-
-/// The locator bar's dot (`hud/locator_bar_dot/default_0`), tinted, centred on `at`.
-fn dot(draw: &mut dyn DrawContext, [x, y]: [f32; 2], size: f32, argb: u32) {
-    let half = size / 2.0;
-    blit(draw, "hud/locator_bar_dot/default_0", [x - half, y - half, size, size], argb);
+/// Kit's marker dot (the locator bar's), tinted, centred on `at`.
+fn dot(draw: &mut dyn DrawContext, at: [f32; 2], size: f32, argb: u32) {
+    blit(draw, marker::SPRITE, marker::layout(at, size).dot, argb);
 }
 
 fn distance_text(host: &dyn ClientHost, blocks: f64) -> String {
@@ -156,12 +141,10 @@ fn distance_text(host: &dyn ClientHost, blocks: f64) -> String {
     template.replace("%s", &format!("{}", blocks.round() as i64))
 }
 
-/// Text centred on `x`, kept whole on screen.
+/// Text centred on `x`, kept whole on screen (Kit's marker rule).
 fn centred_text(draw: &mut dyn DrawContext, text: &str, [x, y]: [f32; 2], argb: u32) {
-    let w = draw.text_width(text);
-    let [sw, _] = draw.size();
-    let left = (x - w / 2.0).clamp(2.0, (sw - w - 2.0).max(2.0));
-    draw.text(text, [left.round(), y.round()], argb, true);
+    let left = marker::centred(x, draw.text_width(text), draw.size()[0]);
+    draw.text(text, [left, y.round()], argb, true);
 }
 
 use crate::kit::lang::item_key;
@@ -196,27 +179,6 @@ fn outlined(draw: &mut dyn DrawContext, text: &str, [x, y]: [f32; 2], argb: u32)
     draw.text(text, [x, y], argb, false);
 }
 
-/// Ten HUD icons for `value` out of 20 (two halves each): the full, half and empty sprites of
-/// one family, from the row's reading start. `blink` uses the hurt container.
-fn icon_row(
-    draw: &mut dyn DrawContext,
-    [full, half, empty]: [&str; 3],
-    value: i32,
-    x: impl Fn(usize) -> f32,
-    y: f32,
-) {
-    for i in 0..10 {
-        let at = [x(i), y, ICON + 1.0, ICON + 1.0];
-        blit(draw, empty, at, TEXT);
-        let left = value - 2 * i as i32;
-        if left >= 2 {
-            blit(draw, full, at, TEXT);
-        } else if left == 1 {
-            blit(draw, half, at, TEXT);
-        }
-    }
-}
-
 /// Draws the markers, the edge arrows and the cards, each part behind its setting.
 pub fn draw(host: &dyn ClientHost, draw: &mut dyn DrawContext) {
     let Some(camera) = host.camera() else { return };
@@ -225,29 +187,63 @@ pub fn draw(host: &dyn ClientHost, draw: &mut dyn DrawContext) {
         markers(host, draw, &camera, screen);
     }
     let mates = lock(&MATES);
-    let now = crate::now();
-    let alerts = s::on(host, s::ALERT);
     for mate in mates.iter().filter(|m| m.member.dimension == camera.dimension) {
-        // In trouble: a bigger red arrow for 3 s, even with the arrows off.
-        let alert = alerts && mate.alert_at.is_some_and(|t| now.saturating_sub(t) < ALERT_SHOW);
-        if s::on(host, s::ARROWS) || alert {
-            let at = [mate.member.x, mate.member.y + 2.2, mate.member.z];
-            if let Some(OnScreen::Edge { x, y, angle }) = place(host, at, screen) {
-                let (size, tint) = if alert { (9.0, DANGER) } else { (6.0, colour(&mate.member.name)) };
-                arrow(draw, [x, y], angle, size, tint);
-                if let Some(face) = head(host, &mate.member.name) {
-                    draw.item_stack(&face, [x - 6.0, y + 7.0], 12.0);
-                }
-            }
-        }
+        friend_mark(host, draw, &camera, mate, screen);
     }
     if s::on(host, s::CARDS) {
         cards(host, draw, &camera, &mates, screen);
     }
 }
 
-fn markers(host: &dyn ClientHost, draw: &mut dyn DrawContext, camera: &mod_api::Camera, screen: [f32; 2]) {
+/// Past this distance the game draws no name over a player: Team's dot takes over.
+pub const NAME_RANGE: f64 = 64.0;
+/// The game's boss bar sprites, for a revive's progress.
+const BAR_BACK: &str = "boss_bar/green_background";
+const BAR_FILL: &str = "boss_bar/green_progress";
+const BAR_W: f32 = 40.0;
+const BAR_H: f32 = 5.0;
+
+/// One mark per friend on screen, all game sprites, each in its own case:
+/// - down (Share's revive): a withered heart where they lie, through walls, with the revive's
+///   progress as a boss bar under it; at the screen edge when out of view;
+/// - in trouble (the alert): a red heart at the screen edge for 3 s, even with arrows off;
+/// - out of view: their colour's locator dot at the screen edge (Edge arrows);
+/// - in view past the game's own name tag (64 blocks): their colour's dot where they stand.
+fn friend_mark(host: &dyn ClientHost, draw: &mut dyn DrawContext, camera: &mod_api::Camera, mate: &Mate, screen: [f32; 2]) {
+    let m = &mate.member;
+    // Over their head, or at their chest while down, under the game's own name tag.
+    let at = [m.x, m.y + if m.down.is_some() { 1.2 } else { 2.2 }, m.z];
+    let Some(spot) = place(host, at, screen) else { return };
+    let (x, y, on_screen) = match spot {
+        OnScreen::Visible { x, y } => (x, y, true),
+        OnScreen::Edge { x, y, .. } => (x, y, false),
+    };
     let size = 9.0 * s::marker_size(host);
+    if let Some(progress) = m.down {
+        blit(draw, "hud/heart/withered_full", [x - size / 2.0, y - size / 2.0, size, size], TEXT);
+        let top = if y > screen[1] / 2.0 { y - size / 2.0 - BAR_H - 2.0 } else { y + size / 2.0 + 2.0 };
+        blit(draw, BAR_BACK, [x - BAR_W / 2.0, top, BAR_W, BAR_H], TEXT);
+        let fill = (BAR_W * f32::from(progress) / 100.0).round();
+        if fill > 0.0 {
+            blit(draw, BAR_FILL, [x - BAR_W / 2.0, top, fill, BAR_H], TEXT);
+        }
+        return;
+    }
+    let now = crate::now();
+    let alert = s::on(host, s::ALERT) && mate.alert_at.is_some_and(|t| now.saturating_sub(t) < ALERT_SHOW);
+    if !on_screen && alert {
+        // Blinks as the HUD's hearts do when hurt.
+        let heart = if (now / 4).is_multiple_of(2) { "hud/heart/full" } else { "hud/heart/full_blinking" };
+        blit(draw, heart, [x - size, y - size, size * 2.0, size * 2.0], TEXT);
+    } else if !on_screen && s::on(host, s::ARROWS) {
+        dot(draw, [x, y], size, colour(&m.name));
+    } else if on_screen && s::on(host, s::PINGS) && distance(camera.position, at) > NAME_RANGE {
+        dot(draw, [x, y], size * 0.8, colour(&m.name));
+    }
+}
+
+fn markers(host: &dyn ClientHost, draw: &mut dyn DrawContext, camera: &mod_api::Camera, screen: [f32; 2]) {
+    let size = marker::SIZE * s::marker_size(host);
     let shown = lock(&MARKERS);
     for s in shown.iter().filter(|s| s.marker.dimension == camera.dimension) {
         let m = &s.marker;
@@ -262,6 +258,7 @@ fn markers(host: &dyn ClientHost, draw: &mut dyn DrawContext, camera: &mod_api::
         let label = distance_text(host, distance(camera.position, at));
         match place(host, at, screen) {
             Some(OnScreen::Visible { x, y }) => {
+                let parts = marker::layout([x, y], size);
                 dot(draw, [x, y], size, tint);
                 let icon = match m.kind {
                     PingKind::Loot => m.block.as_deref().and_then(|b| item_key(host, b)),
@@ -269,13 +266,13 @@ fn markers(host: &dyn ClientHost, draw: &mut dyn DrawContext, camera: &mod_api::
                     _ => None,
                 };
                 if let Some(icon) = icon {
-                    draw.item(icon, [x - 8.0, y - size / 2.0 - 18.0], 16.0);
+                    draw.item(icon, [x - marker::ICON / 2.0, parts.above - marker::ICON], marker::ICON);
                 }
-                centred_text(draw, &label, [x, y + size / 2.0 + 2.0], TEXT);
+                centred_text(draw, &label, [x, parts.below], TEXT);
             }
-            Some(OnScreen::Edge { x, y, angle }) if s::on(host, s::ARROWS) => {
-                arrow(draw, [x, y], angle, 6.0, tint);
-                centred_text(draw, &label, [x, y + 8.0], TEXT);
+            Some(OnScreen::Edge { x, y, .. }) if s::on(host, s::ARROWS) => {
+                dot(draw, [x, y], size, tint);
+                centred_text(draw, &label, [x, marker::edge_line(marker::layout([x, y], size), screen[1])], TEXT);
             }
             _ => {}
         }
@@ -332,25 +329,20 @@ fn fit(draw: &dyn DrawContext, text: &str, width: f32) -> String {
     format!("{cut}…")
 }
 
-/// The game's tooltip panel around a content rectangle, as vanilla draws a tooltip.
-fn panel(draw: &mut dyn DrawContext, [x, y, w, h]: [f32; 4], tint: u32) {
-    let rect = [x - BLEED, y - BLEED, w + 2.0 * BLEED, h + 2.0 * BLEED];
-    blit(draw, BACKGROUND, rect, tint);
-    blit(draw, FRAME, rect, PANEL_TINT);
-}
-
 fn cards(host: &dyn ClientHost, draw: &mut dyn DrawContext, camera: &mod_api::Camera, mates: &[Mate], [w, _]: [f32; 2]) {
     let rtl = crate::kit::rtl::right_to_left(host);
     // The cards' side: the reading start, or its end; Arabic's start is the right.
-    let at_right = (s::side(host) == Side::End) != rtl;
+    let corner = s::corner(host);
+    let at_right = corner.right;
     let now = crate::now();
-    let mut top = MARGIN + VISIBLE;
+    let effects = if corner == place_hud::GAME { place_hud::effect_height(host) } else { 0.0 };
+    let mut top = place_hud::clear_top(corner, effects) + MARGIN + VISIBLE;
     for mate in mates {
         let m = &mate.member;
         let here = m.dimension == camera.dimension;
         let at = [m.x, m.y, m.z];
         let place_text = here.then(|| distance_text(host, distance(camera.position, at)));
-        let place_w = place_text.as_ref().map_or(ICON + 1.0, |t| ICON + 1.0 + draw.text_width(t));
+        let place_w = place_text.as_ref().map_or(ICON + 1.0, |t| draw.text_width(t));
         let level_text = (m.level > 0).then(|| m.level.to_string());
         let level_w = level_text.as_ref().map(|t| draw.text_width(t));
         let rows = if m.armor > 0 { 3 } else { 2 };
@@ -365,8 +357,8 @@ fn cards(host: &dyn ClientHost, draw: &mut dyn DrawContext, camera: &mod_api::Ca
             [left + x, top + y, pw, ph]
         };
 
-        let hurt = mate.hurt_at.is_some_and(|t| now.saturating_sub(t) < FLASH);
-        panel(draw, [left, top, cw, ch], if hurt { HURT_TINT } else { PANEL_TINT });
+        let hurt = m.down.is_some() || mate.hurt_at.is_some_and(|t| now.saturating_sub(t) < FLASH);
+        let _ = draw.gui_paint(&gui::panel([left, top, cw, ch], if hurt { HURT_TINT } else { PLAIN }));
 
         let [hx, hy, ..] = put(layout.head);
         if let Some(face) = head(host, &m.name) {
@@ -379,15 +371,11 @@ fn cards(host: &dyn ClientHost, draw: &mut dyn DrawContext, camera: &mod_api::Ca
         let [nx, ny, ..] = put(layout.name);
         draw.text(&name, [nx, ny], TEXT, true);
 
-        // The place reads arrow then distance; the arrow points where they really are, so it
-        // never mirrors.
-        let [px, py, pw, _] = put(layout.place);
+        // The distance; where they are is the edge arrow's and the dot's (and the minimap's).
+        let [px, py, _, _] = put(layout.place);
         match &place_text {
             Some(text) => {
-                let arrow_x = if rtl { px + pw - ICON / 2.0 } else { px + ICON / 2.0 };
-                let text_x = if rtl { px } else { px + ICON + 1.0 };
-                arrow(draw, [arrow_x, py + 4.0], bearing(camera.position, camera.yaw, at), 3.5, DIM);
-                draw.text(text, [text_x, py], DIM, true);
+                draw.text(text, [px, py], DIM, true);
             }
             None => {
                 if let Some(icon) = dimension_icon(host, &m.dimension) {
@@ -397,18 +385,19 @@ fn cards(host: &dyn ClientHost, draw: &mut dyn DrawContext, camera: &mod_api::Ca
         }
 
         let hp = (m.health / m.max_health.max(1.0) * 20.0).round() as i32;
-        let heart = if hurt { "hud/heart/container_blinking" } else { "hud/heart/container" };
+        // Down (Share's revive): their hearts withered; the revive's progress is the mark's bar.
+        let hearts = if m.down.is_some() { gui::WITHERED } else if hurt { gui::HEARTS_HURT } else { gui::HEARTS };
         let mut families = Vec::new();
         if m.armor > 0 {
-            families.push((["hud/armor_full", "hud/armor_half", "hud/armor_empty"], m.armor));
+            families.push((gui::ARMOR, m.armor));
         }
-        families.push((["hud/heart/full", "hud/heart/half", heart], hp));
-        families.push((["hud/food_full", "hud/food_half", "hud/food_empty"], m.food));
+        families.push((hearts, hp));
+        families.push((gui::FOOD, m.food));
         for (rect, (sprites, value)) in layout.rows.iter().zip(families) {
             let [rx, ry, ..] = put(*rect);
             // Icon i from the row's reading start, so a mirrored row fills from the right.
             let x = |i: usize| if rtl { rx + ROW_W - (i + 1) as f32 * ICON - 1.0 } else { rx + i as f32 * ICON };
-            icon_row(draw, sprites, value, x, ry);
+            let _ = draw.gui_paint(&gui::icon_row(sprites, value, 10, x, ry));
         }
 
         top += ch + 2.0 * VISIBLE + MARGIN;
@@ -478,6 +467,20 @@ mod tests {
             assert!(!(y < CORNER[1] && (x < CORNER[0] || x > screen[0] - CORNER[0])), "{angle}: {x},{y}");
             assert!((EDGE - 1e-3..=screen[0] - EDGE + 1e-3).contains(&x) && (EDGE - 1e-3..=screen[1] - EDGE + 1e-3).contains(&y));
         }
+    }
+
+    #[test]
+    fn edge_arrows_keep_out_of_the_hotbar() {
+        for screen in [[800.0, 450.0], [427.0, 240.0], [1920.0, 1080.0]] {
+            for step in 0..360 {
+                let angle = step as f32 * std::f32::consts::TAU / 360.0;
+                let [x, y] = edge_point(angle, screen);
+                assert!(!(y > screen[1] - BAR[1] && (x - screen[0] / 2.0).abs() < BAR[0] - 1e-3), "{screen:?} {angle}: {x},{y}");
+            }
+        }
+        // Straight behind slides along the bottom edge.
+        let [x, y] = edge_point(std::f32::consts::PI, [800.0, 450.0]);
+        assert!((y - (450.0 - EDGE)).abs() < 1e-3 && (x - 400.0).abs() >= BAR[0] - 1e-3);
     }
 
     #[test]

@@ -1,8 +1,8 @@
 //! Team: play together without typing.
 //!
 //! - **Ping** (`ping.rs`): press the ping key while looking at something up to 128 blocks away;
-//!   every teammate sees a marker over it, through walls, with its distance, in your colour.
-//! - **Roster** (`roster.rs`): a card per teammate at the side of the screen (name, health,
+//!   every friend sees a marker over it, through walls, with its distance, in your colour.
+//! - **Roster** (`roster.rs`): a card per friend at the side of the screen (name, health,
 //!   food, distance and direction), an arrow at the screen edge when they are out of view, and a
 //!   red flash when they get hurt.
 //!
@@ -19,6 +19,7 @@
 mod kit;
 #[cfg(not(kit_local))]
 use ::kit;
+mod beam;
 mod hud;
 pub mod payloads;
 pub mod ping;
@@ -28,7 +29,7 @@ mod settings;
 
 pub use hud::colour;
 
-/// The teammates this client knows, read under their lock.
+/// The friends this client knows, read under their lock.
 pub fn with_mates<R>(read: impl FnOnce(&[roster::Mate]) -> R) -> R {
     read(&lock(&roster::MATES))
 }
@@ -40,7 +41,7 @@ pub fn with_markers<R>(read: impl FnOnce(&[ping::Shown]) -> R) -> R {
 
 use mod_api::{
     ClientHost, ClientTickPreEvent, GuiLayer, GuiLayerDrawEvent, GuiLayerPlacement, Hooks,
-    KeyRegistration, PayloadId, RegisterGuiLayersEvent, Registrar, RegistrationContext,
+    KeyRegistration, PayloadId, RegisterGuiLayersEvent, RenderLevelStageEvent, Registrar, RegistrationContext,
     ServerHost, ServerTickEvent,
 };
 #[allow(unused_imports)]
@@ -75,7 +76,7 @@ impl Hooks for Mod {
             let _ = r.register_setting(spec);
         }
         let mut handlers = r.payload_handlers();
-        let mut view = handlers.registrar("1").optional();
+        let mut view = handlers.registrar("2").optional();
         let send = view.play_to_server_typed(PayloadId("team:ping".into()), ping::relay);
         let show = view.play_to_client_typed(PayloadId("team:marker".into()), ping::receive);
         let roster = view.play_to_client_typed(PayloadId("team:roster".into()), roster::receive);
@@ -98,12 +99,16 @@ impl Hooks for Mod {
         }
         ping::expire(host);
         roster::alarm(host);
-        roster::demo(host);
     }
 
     /// Server: every few ticks, each player gets the roster of the others.
     fn server_tick(&self, host: &mut dyn ServerHost, event: &mut ServerTickEvent<'_>) {
         roster::broadcast(host, event);
+    }
+
+    /// Ping beams in the world.
+    fn render_level_stage(&self, host: &dyn ClientHost, event: &mut RenderLevelStageEvent<'_>) {
+        beam::draw(host, event);
     }
 
     fn gui_layer_draw(&self, host: &dyn ClientHost, event: &mut GuiLayerDrawEvent<'_>) {

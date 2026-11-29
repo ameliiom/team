@@ -1,6 +1,6 @@
 id = "team"
 name = "Team"
-version = "0.3.3"
+version = "0.3.5"
 description = "Play together without typing: ping a spot for your friends, and see their health, food and where they are."
 authors = ["ameliiom"]
 license = "MIT"
@@ -17,4 +17,4 @@ mixins = "e59da9094f0c2fdda6c627fe9eff22dec6a906f0"
 
 [dependencies]
 # The shared code (rtl, settings, …).
-kit = "^0.1"
+kit = "^0.1.2"
